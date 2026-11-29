@@ -27,3 +27,10 @@ dist-ssr
 
 # Duplicate project folder (ignore)
 shift_pdi/
+# Local Supabase backups (contain real data)
+backups/
+# Local Supabase backups (contain real data)
+backups/
+
+.env.backup
+.env.restore-test

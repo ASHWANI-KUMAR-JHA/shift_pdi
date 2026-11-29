@@ -149,6 +149,9 @@ export async function fetchWorkOrderItems(workOrderId) {
       .select('*')
       .eq('work_order_id', workOrderId)
       .order('created_at', { ascending: true })
+      // Tie-breaker: many rows share one created_at, so without a unique
+      // second key paging can repeat or skip rows.
+      .order('id', { ascending: true })
       .range(from, from + batchSize - 1);
     if (error) throw error;
     if (!data || data.length === 0) break;
@@ -206,6 +209,64 @@ export async function markItemAvailable(id) {
     .select();
   if (error) throw error;
   return data?.[0] || null;
+}
+
+// Edit a serial and propagate the new text everywhere it is stored.
+// Updates the work_order_items row, then every installation (which stores the
+// serial as plain text) tied to the same work order with the old serial.
+// JCR and the other reports read from installations, so they pick it up.
+// `workOrder` is the work_orders row ({ name, order_numbers }).
+export async function updateWorkOrderItemSerial(item, newSerialRaw, workOrder) {
+  const newSerial = String(newSerialRaw || '').trim();
+  const oldSerial = String(item.serial || '').trim();
+  if (!newSerial) throw new Error('Serial cannot be empty.');
+  if (newSerial === oldSerial) return { installationsUpdated: 0 };
+
+  const { error } = await supabase
+    .from(WORK_ORDER_ITEMS_TABLE)
+    .update({ serial: newSerial })
+    .eq('id', item.id);
+  if (error) {
+    if (error.code === '23505') {
+      throw new Error(`Serial "${newSerial}" already exists in this work order.`);
+    }
+    throw error;
+  }
+
+  const column = { module: 'module_serial', battery: 'battery_serial', luminaire: 'luminaire_serial' }[item.category];
+  const orderKeys = normalizeOrderNumbers([workOrder?.name, ...(workOrder?.order_numbers || [])]);
+  if (!column || orderKeys.length === 0) return { installationsUpdated: 0 };
+
+  // Installations store the work order as free text; match case-insensitively.
+  const { data: candidates, error: findErr } = await supabase
+    .from('installations')
+    .select(`id, work_order, ${column}`)
+    .ilike(column, oldSerial.replace(/[\\%_]/g, '\\$&'));
+  // Any failure from here on restores the original serial so the two tables
+  // never disagree.
+  const rollback = async () => {
+    await supabase.from(WORK_ORDER_ITEMS_TABLE).update({ serial: oldSerial }).eq('id', item.id);
+  };
+  if (findErr) {
+    await rollback();
+    throw findErr;
+  }
+  const keys = new Set(orderKeys.map((k) => k.toLowerCase()));
+  const ids = (candidates || [])
+    .filter((r) => keys.has(String(r.work_order || '').trim().toLowerCase()))
+    .map((r) => r.id);
+  if (ids.length === 0) return { installationsUpdated: 0 };
+
+  const { data: updated, error: updErr } = await supabase
+    .from('installations')
+    .update({ [column]: newSerial })
+    .in('id', ids)
+    .select('id');
+  if (updErr) {
+    await rollback();
+    throw updErr;
+  }
+  return { installationsUpdated: updated?.length || 0 };
 }
 
 export async function deleteWorkOrderItem(id) {

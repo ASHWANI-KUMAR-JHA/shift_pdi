@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
-  ArrowLeft, LogOut, Trash2, RefreshCw, Upload, ClipboardList,
+  ArrowLeft, LogOut, Trash2, Pencil, Check, X, RefreshCw, Upload, ClipboardList,
   Share2, Download, ChevronDown, ChevronRight, Package, CheckCircle2, Clock, FileUp,
 } from 'lucide-react';
 import Logo from './Logo';
@@ -15,6 +15,7 @@ import {
   insertWorkOrderItems,
   deleteWorkOrderItem,
   markItemAvailable,
+  updateWorkOrderItemSerial,
   summarizeItems,
   parseSerialFile,
 } from '../utils/workorders';
@@ -263,6 +264,36 @@ function WorkOrderCard({ order, expanded, onToggle, onDelete }) {
     }
   }, []);
 
+  const [editingId, setEditingId] = useState(null);
+  const [editValue, setEditValue] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const startEdit = (it) => { setEditingId(it.id); setEditValue(it.serial); };
+  const cancelEdit = () => { setEditingId(null); setEditValue(''); };
+
+  const saveEdit = async (it) => {
+    const next = editValue.trim();
+    if (!next) { setError('Serial cannot be empty.'); return; }
+    if (next === it.serial) { cancelEdit(); return; }
+    if (!window.confirm(
+      `Change serial "${it.serial}" to "${next}"?\n\nThis also updates the same serial in matching installation records for this work order.`
+    )) return;
+    setSavingEdit(true);
+    try {
+      const { installationsUpdated } = await updateWorkOrderItemSerial(it, next, order);
+      setItems((prev) => prev.map((x) => (x.id === it.id ? { ...x, serial: next } : x)));
+      setError(null);
+      cancelEdit();
+      if (installationsUpdated > 0) {
+        window.alert(`Serial updated. ${installationsUpdated} installation record(s) were updated too.`);
+      }
+    } catch (err) {
+      setError(`Update failed: ${err.message}`);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   const handleDeleteItem = useCallback(async (id) => {
     try {
       await deleteWorkOrderItem(id);
@@ -442,7 +473,21 @@ function WorkOrderCard({ order, expanded, onToggle, onDelete }) {
                 {items.map((it) => (
                   <tr key={it.id} className={it.status === 'used' ? 'row-used' : ''}>
                     <td>{CATEGORY_LABELS[it.category] || it.category}</td>
-                    <td className="mono">{it.serial}</td>
+                    <td className="mono">
+                      {editingId === it.id ? (
+                        <input
+                          className="wo-serial-input"
+                          value={editValue}
+                          autoFocus
+                          disabled={savingEdit}
+                          onChange={(e) => setEditValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') saveEdit(it);
+                            if (e.key === 'Escape') cancelEdit();
+                          }}
+                        />
+                      ) : it.serial}
+                    </td>
                     <td>
                       <span className={`status-badge ${it.status}`}>
                         {it.status === 'used' ? 'Used' : 'Available'}
@@ -450,6 +495,20 @@ function WorkOrderCard({ order, expanded, onToggle, onDelete }) {
                     </td>
                     <td>{it.used_by || '—'}</td>
                     <td className="action-col">
+                      {editingId === it.id ? (
+                        <>
+                          <button className="btn-icon" disabled={savingEdit} onClick={() => saveEdit(it)} title="Save">
+                            <Check size={14} />
+                          </button>
+                          <button className="btn-icon" disabled={savingEdit} onClick={cancelEdit} title="Cancel">
+                            <X size={14} />
+                          </button>
+                        </>
+                      ) : (
+                        <button className="btn-icon" onClick={() => startEdit(it)} title="Edit serial">
+                          <Pencil size={14} />
+                        </button>
+                      )}
                       {it.status === 'used' && (
                         <button className="btn-icon" onClick={() => handleRevert(it.id)} title="Mark available">
                           <RefreshCw size={14} />
