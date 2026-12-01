@@ -410,6 +410,12 @@ function PublicInstallationForm({ onLogout, initialWorkOrder = '' }) {
   const doSubmit = useCallback(async () => {
     setShowConfirm(false);
     setError(null);
+    // Every submission must record who created it. If the session has no
+    // usable name/email, stop before anything is saved and ask to log in again.
+    if (!(currentUser && (currentUser.name || currentUser.email))) {
+      setError('We could not identify your login. Please log out and log in again before submitting.');
+      return;
+    }
     setSubmitting(true);
     try {
       // Block stale sessions: a user who was deactivated or removed after

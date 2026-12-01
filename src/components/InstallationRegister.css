@@ -611,9 +611,10 @@
 .dash-pagination {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
+  flex-direction: column;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 8px;
   margin-top: 14px;
   padding: 4px 2px;
 }

@@ -19,9 +19,64 @@ function buildPath(key, file) {
   return `${key}/${stamp}_${rand}_${safeName}`;
 }
 
+// ---- Image compression -----------------------------------------------------
+// Safety rules (to avoid corrupting uploads):
+//  * Only JPEG / PNG / WebP images are touched. PDFs, GIF, SVG and everything
+//    else are uploaded byte-for-byte unchanged.
+//  * The image is downscaled (never upscaled) to MAX_DIMENSION and re-encoded
+//    as JPEG. EXIF rotation is applied by the browser while decoding.
+//  * The result is used only if it is a valid, decodable image with the
+//    expected dimensions and is meaningfully smaller than the original.
+//    On any failure or doubt the ORIGINAL file is uploaded instead.
+const COMPRESSIBLE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const MAX_DIMENSION = 2000;
+const JPEG_QUALITY = 0.85;
+const MIN_SAVING_RATIO = 0.95; // keep compressed only if < 95% of original size
+const SKIP_BELOW_BYTES = 150 * 1024; // already small, leave as is
+
+async function compressImage(file) {
+  try {
+    if (!file || !COMPRESSIBLE_TYPES.includes(file.type)) return file;
+    if (file.size < SKIP_BELOW_BYTES) return file;
+    if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') return file;
+
+    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const scale = Math.min(1, MAX_DIMENSION / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) { bitmap.close?.(); return file; }
+    // JPEG has no alpha: paint white first so transparent PNGs don't turn black.
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close?.();
+
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', JPEG_QUALITY));
+    if (!blob || blob.type !== 'image/jpeg' || blob.size === 0) return file;
+    if (blob.size >= file.size * MIN_SAVING_RATIO) return file;
+
+    // Verify the output decodes and has the dimensions we intended.
+    const check = await createImageBitmap(blob);
+    const ok = check.width === w && check.height === h;
+    check.close?.();
+    if (!ok) return file;
+
+    const baseName = (file.name || 'image').replace(/\.[^.]+$/, '');
+    return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg', lastModified: Date.now() });
+  } catch {
+    return file;
+  }
+}
+
 // Upload a single file under the given logical key. Returns metadata that is
 // stored on the installation record: { name, path, url, size, type }.
-async function uploadOne(key, file) {
+async function uploadOne(key, originalFile) {
+  const file = await compressImage(originalFile);
   const path = buildPath(key, file);
   const { error } = await supabase.storage
     .from(INSTALLATION_BUCKET)
