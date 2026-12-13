@@ -12,6 +12,7 @@ import RMSNotEnteredReport from './components/RMSNotEnteredReport';
 import PublicInstallationForm from './components/PublicInstallationForm';
 import GeoDebug from './components/GeoDebug';
 import UserManager from './components/UserManager';
+import StorageManager from './components/StorageManager';
 import Login from './components/Login';
 import { isAuthenticated, clearSession } from './utils/auth';
 import './App.css';
@@ -123,6 +124,11 @@ function App() {
   // Show the RMS Not Entered Report page
   if (currentPage === 'rmsReport') {
     return <RMSNotEnteredReport onBack={goHome} onLogout={handleLogout} />;
+  }
+
+  // Show the Storage Manager page (bulk download / cleanup of uploaded files)
+  if (currentPage === 'storage') {
+    return <StorageManager onBack={goHome} onLogout={handleLogout} />;
   }
 
   // Default landing page.

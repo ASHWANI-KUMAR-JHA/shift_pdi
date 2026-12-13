@@ -20,6 +20,7 @@ import {
   Plus,
   Sun,
   ChevronRight,
+  HardDrive,
 } from 'lucide-react';
 import Logo from './Logo';
 import { getCurrentUser } from '../utils/auth';
@@ -44,6 +45,7 @@ const NAV_ITEMS = [
   { key: 'pdi', label: 'PDI', icon: ClipboardCheck },
   { key: 'letterGenerator', label: 'Letters', icon: Mail },
   { key: 'users', label: 'Users', icon: Users },
+  { key: 'storage', label: 'Storage', icon: HardDrive },
 ];
 
 const TOOLS = [
@@ -124,6 +126,14 @@ const TOOLS = [
     title: 'Users',
     description: 'Manage team members, roles and access to the workspace.',
     icon: Users,
+    accent: 'slate',
+    tag: 'Admin',
+  },
+  {
+    key: 'storage',
+    title: 'Storage Manager',
+    description: 'Bulk download site images and attachments, check Supabase space and safely free it up.',
+    icon: HardDrive,
     accent: 'slate',
     tag: 'Admin',
   },

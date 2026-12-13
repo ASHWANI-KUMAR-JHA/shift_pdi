@@ -29,8 +29,9 @@ dist-ssr
 shift_pdi/
 # Local Supabase backups (contain real data)
 backups/
-# Local Supabase backups (contain real data)
-backups/
 
-.env.backup
-.env.restore-test
+# Environment files hold secret keys. Never commit them.
+.env
+.env.*
+!.env.example
+
