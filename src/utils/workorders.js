@@ -429,3 +429,184 @@ export async function releaseInstallationWorkOrderItems(installation) {
   const { updated } = await markItemsAvailable(ids);
   return { released: updated };
 }
+
+// ===== Bulk Status Update =====
+// Parse a spreadsheet with columns: Serial Number, Status, Name of User
+// Updates the status of work order items and records who updated them.
+export async function parseStatusUpdateFile(file) {
+  const { readSheetRows } = await import('./spreadsheet');
+  const rows = await readSheetRows(file);
+  if (!rows.length) return { updates: [], errors: [] };
+
+  // Find header row (looks for columns like "serial", "status", "user", "name")
+  let headerRowIdx = -1;
+  let serialColIdx = -1;
+  let statusColIdx = -1;
+  let userColIdx = -1;
+
+  for (let i = 0; i < Math.min(rows.length, 5); i++) {
+    const row = rows[i];
+    for (let j = 0; j < row.length; j++) {
+      const cell = String(row[j] || '').toLowerCase().trim();
+      if (/^serial\s*(number|no\.?)?$|^s\.?\s*no\.?$/.test(cell)) serialColIdx = j;
+      if (/^status$/.test(cell)) statusColIdx = j;
+      if (/^(name\s*of\s*)?user$|^updated\s*by$|^assigned\s*to$/.test(cell)) userColIdx = j;
+    }
+    if (serialColIdx >= 0 && statusColIdx >= 0) {
+      headerRowIdx = i;
+      break;
+    }
+  }
+
+  if (headerRowIdx < 0 || serialColIdx < 0 || statusColIdx < 0) {
+    return {
+      updates: [],
+      errors: [
+        'Could not find required columns: "Serial Number", "Status", and optionally "Name of User". ' +
+        'Please ensure your Excel file has these column headers.',
+      ],
+    };
+  }
+
+  const updates = [];
+  const errors = [];
+  
+  // Parse data rows (skip header and empty rows)
+  for (let i = headerRowIdx + 1; i < rows.length; i++) {
+    const row = rows[i];
+    const serial = String(row[serialColIdx] || '').trim();
+    const status = String(row[statusColIdx] || '').trim().toLowerCase();
+    const user = userColIdx >= 0 ? String(row[userColIdx] || '').trim() : '';
+
+    if (!serial) continue; // Skip empty rows
+
+    // Validate status
+    if (!['available', 'used', 'pending'].includes(status)) {
+      errors.push(`Row ${i + 1}: Invalid status "${status}". Must be "available", "used", or "pending".`);
+      continue;
+    }
+
+    updates.push({
+      serial,
+      status,
+      usedBy: user || null,
+      rowNum: i + 1,
+    });
+  }
+
+  if (updates.length === 0 && errors.length === 0) {
+    errors.push('No valid data rows found in the spreadsheet.');
+  }
+
+  return { updates, errors };
+}
+
+// Apply bulk status updates to work order items
+// `workOrderId` - the work order to update
+// `updates` - array of { serial, status, usedBy } objects
+// Returns { successful: number, failed: number, errors: [] }
+export async function applyBulkStatusUpdates(workOrderId, updates) {
+  if (!updates || updates.length === 0) {
+    return { successful: 0, failed: 0, errors: [] };
+  }
+
+  const items = await fetchWorkOrderItems(workOrderId);
+  const errors = [];
+  let successful = 0;
+  let failed = 0;
+
+  for (const update of updates) {
+    try {
+      const serial = String(update.serial || '').trim();
+      const status = String(update.status || '').trim().toLowerCase();
+      const usedBy = update.usedBy || null;
+
+      // Find matching item (case-insensitive serial match)
+      const item = items.find(
+        (it) => String(it.serial || '').toLowerCase() === serial.toLowerCase()
+      );
+
+      if (!item) {
+        errors.push(`Serial "${serial}" not found in this work order.`);
+        failed += 1;
+        continue;
+      }
+
+      // Update the item
+      let updateData = { status };
+      if (status === 'used') {
+        updateData.used_by = usedBy;
+        updateData.used_at = new Date().toISOString();
+      } else if (status === 'available') {
+        updateData.used_by = null;
+        updateData.used_at = null;
+      }
+      // For 'pending', just update status, leave used_by and used_at as is
+
+      const { error } = await supabase
+        .from(WORK_ORDER_ITEMS_TABLE)
+        .update(updateData)
+        .eq('id', item.id);
+
+      if (error) {
+        errors.push(`Serial "${serial}": Failed to update - ${error.message}`);
+        failed += 1;
+      } else {
+        successful += 1;
+      }
+    } catch (err) {
+      errors.push(`Serial "${update.serial}": ${err.message}`);
+      failed += 1;
+    }
+  }
+
+  return { successful, failed, errors };
+}
+
+// ===== Export Work Order Items =====
+// Status display options available in the system
+export const STATUS_OPTIONS = [
+  { value: 'available', label: 'Available', description: 'Unit is in stock and ready to use' },
+  { value: 'used', label: 'Used', description: 'Unit has been deployed/installed' },
+  { value: 'pending', label: 'Pending', description: 'Unit is in transit or awaiting deployment' },
+];
+
+// Export work order items as CSV format (Serial Number, Status, Name of User)
+export function exportWorkOrderItemsAsCSV(items, workOrderName) {
+  const header = ['Serial Number', 'Status', 'Name of User'];
+  const lines = [header.join(',')];
+
+  for (const item of items) {
+    const serial = String(item.serial || '').replace(/"/g, '""');
+    const status = String(item.status || '').replace(/"/g, '""');
+    const usedBy = String(item.used_by || '').replace(/"/g, '""');
+
+    // Escape fields with commas or quotes
+    const escapedSerial = /[",\n]/.test(serial) ? `"${serial}"` : serial;
+    const escapedStatus = /[",\n]/.test(status) ? `"${status}"` : status;
+    const escapedUsedBy = /[",\n]/.test(usedBy) ? `"${usedBy}"` : usedBy;
+
+    lines.push(`${escapedSerial},${escapedStatus},${escapedUsedBy}`);
+  }
+
+  // Add BOM (Byte Order Mark) for Excel to handle UTF-8 properly
+  const csv = '\uFEFF' + lines.join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  
+  // Create filename from work order name
+  const safeName = (workOrderName || 'work_order').replace(/[^\w\-]+/g, '_').substring(0, 50);
+  link.download = `${safeName}_status_export_${new Date().toISOString().split('T')[0]}.csv`;
+  
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+// Get status display info
+export function getStatusInfo(status) {
+  return STATUS_OPTIONS.find(opt => opt.value === status) || { value: status, label: status, description: '' };
+}

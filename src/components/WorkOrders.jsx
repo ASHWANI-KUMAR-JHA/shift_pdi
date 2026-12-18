@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
   ArrowLeft, LogOut, Trash2, Pencil, Check, X, RefreshCw, Upload, ClipboardList,
   Share2, Download, ChevronDown, ChevronRight, Package, CheckCircle2, Clock, FileUp,
+  AlertCircle,
 } from 'lucide-react';
 import Logo from './Logo';
 import { getCurrentUser } from '../utils/auth';
@@ -18,6 +19,11 @@ import {
   updateWorkOrderItemSerial,
   summarizeItems,
   parseSerialFile,
+  parseStatusUpdateFile,
+  applyBulkStatusUpdates,
+  exportWorkOrderItemsAsCSV,
+  STATUS_OPTIONS,
+  getStatusInfo,
 } from '../utils/workorders';
 import { uploadWorkOrderPdf, listWorkOrderPdfs, deleteWorkOrderPdf } from '../utils/storageUploads';
 import './WorkOrders.css';
@@ -267,6 +273,10 @@ function WorkOrderCard({ order, expanded, onToggle, onDelete }) {
   const [editingId, setEditingId] = useState(null);
   const [editValue, setEditValue] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [showStatusUpload, setShowStatusUpload] = useState(false);
+  const [statusUploadMsg, setStatusUploadMsg] = useState(null);
+  const [statusUploadLoading, setStatusUploadLoading] = useState(false);
+  const statusUploadRef = useRef(null);
 
   const startEdit = (it) => { setEditingId(it.id); setEditValue(it.serial); };
   const cancelEdit = () => { setEditingId(null); setEditValue(''); };
@@ -294,6 +304,66 @@ function WorkOrderCard({ order, expanded, onToggle, onDelete }) {
     }
   };
 
+  // Handle bulk status update from Excel
+  const handleStatusUpdateUpload = useCallback(async (file) => {
+    if (!file) return;
+    setStatusUploadLoading(true);
+    setStatusUploadMsg(null);
+    try {
+      const { updates, errors: parseErrors } = await parseStatusUpdateFile(file);
+      
+      if (parseErrors.length > 0) {
+        setStatusUploadMsg({
+          type: 'error',
+          text: `Parse errors:\n${parseErrors.join('\n')}`,
+        });
+        setStatusUploadLoading(false);
+        return;
+      }
+
+      if (updates.length === 0) {
+        setStatusUploadMsg({
+          type: 'error',
+          text: 'No valid data rows found in the file.',
+        });
+        setStatusUploadLoading(false);
+        return;
+      }
+
+      // Show preview and ask for confirmation
+      const preview = updates.slice(0, 5).map((u) => `${u.serial} → ${u.status} (${u.usedBy || 'N/A'})`).join('\n');
+      const message = `Found ${updates.length} updates:\n${preview}${updates.length > 5 ? `\n... and ${updates.length - 5} more` : ''}\n\nApply these updates?`;
+      
+      if (!window.confirm(message)) {
+        setStatusUploadLoading(false);
+        return;
+      }
+
+      // Apply updates
+      const { successful, failed, errors: applyErrors } = await applyBulkStatusUpdates(order.id, updates);
+      
+      let resultMsg = `✓ Updated ${successful} serial(s).`;
+      if (failed > 0) resultMsg += ` ${failed} failed.`;
+      
+      setStatusUploadMsg({
+        type: failed > 0 ? 'warning' : 'success',
+        text: resultMsg + (applyErrors.length > 0 ? `\n\nErrors:\n${applyErrors.slice(0, 3).join('\n')}${applyErrors.length > 3 ? `\n... and ${applyErrors.length - 3} more` : ''}` : ''),
+      });
+
+      // Refresh items
+      await loadItems();
+      setShowStatusUpload(false);
+    } catch (err) {
+      setStatusUploadMsg({
+        type: 'error',
+        text: `Upload failed: ${err.message}`,
+      });
+    } finally {
+      setStatusUploadLoading(false);
+      if (statusUploadRef.current) statusUploadRef.current.value = '';
+    }
+  }, [order.id, loadItems]);
+
   const handleDeleteItem = useCallback(async (id) => {
     try {
       await deleteWorkOrderItem(id);
@@ -305,24 +375,8 @@ function WorkOrderCard({ order, expanded, onToggle, onDelete }) {
 
   const exportCsv = useCallback(() => {
     if (items.length === 0) return;
-    const esc = (v) => {
-      const s = v == null ? '' : String(v);
-      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const header = ['Category', 'Serial', 'Status', 'Used By', 'Used At'];
-    const lines = [header.map(esc).join(',')];
-    for (const it of items) {
-      lines.push([CATEGORY_LABELS[it.category] || it.category, it.serial, it.status, it.used_by, it.used_at].map(esc).join(','));
-    }
-    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `workorder_${order.name.replace(/[^\w-]+/g, '_')}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    // Export in the same format as the status update file
+    exportWorkOrderItemsAsCSV(items, order.name);
   }, [items, order.name]);
 
   return (
@@ -420,6 +474,97 @@ function WorkOrderCard({ order, expanded, onToggle, onDelete }) {
             {uploadMsg && <div className={`msg ${uploadMsg.type}`}>{uploadMsg.text}</div>}
           </div>
 
+          {/* Status Update Section */}
+          <div className="wo-status-update-section">
+            <div className="wo-status-update-header">
+              <h3 className="wo-section-heading">🔄 Update Unit Status</h3>
+              <button
+                className="btn-toggle-status-upload"
+                onClick={() => setShowStatusUpload(!showStatusUpload)}
+                title="Toggle status update panel"
+              >
+                {showStatusUpload ? 'Hide' : 'Show'} Status Update
+              </button>
+            </div>
+            
+            {showStatusUpload && (
+              <div className="wo-status-update-panel">
+                <p className="wo-section-hint">
+                  Upload an Excel/CSV file with columns: <strong>Serial Number</strong>, <strong>Status</strong>, <strong>Name of User</strong>
+                  <br />
+                  Status can be: <code>available</code>, <code>used</code>, or <code>pending</code>
+                  <br />
+                  This will update the status of units in this work order.
+                </p>
+                
+                <div className="wo-status-upload-controls">
+                  <button
+                    className="btn-status-upload"
+                    onClick={() => statusUploadRef.current?.click()}
+                    disabled={statusUploadLoading}
+                  >
+                    <Upload size={14} /> {statusUploadLoading ? 'Processing...' : 'Upload Status File'}
+                  </button>
+                  <input
+                    ref={statusUploadRef}
+                    type="file"
+                    accept=".csv,.tsv,.txt,.xlsx,.xls,text/csv"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) handleStatusUpdateUpload(file);
+                    }}
+                    disabled={statusUploadLoading}
+                  />
+                </div>
+
+                {statusUploadMsg && (
+                  <div className={`msg ${statusUploadMsg.type}`}>
+                    {statusUploadMsg.text.split('\n').map((line, idx) => (
+                      <div key={idx}>{line}</div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="wo-status-template-info">
+                  <details>
+                    <summary className="wo-status-summary">
+                      <AlertCircle size={14} /> File Format Example
+                    </summary>
+                    <div className="wo-status-example">
+                      <table className="wo-example-table">
+                        <thead>
+                          <tr>
+                            <th>Serial Number</th>
+                            <th>Status</th>
+                            <th>Name of User</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr>
+                            <td>SP-001-2025</td>
+                            <td>used</td>
+                            <td>John Smith</td>
+                          </tr>
+                          <tr>
+                            <td>SP-002-2025</td>
+                            <td>available</td>
+                            <td></td>
+                          </tr>
+                          <tr>
+                            <td>SP-003-2025</td>
+                            <td>pending</td>
+                            <td>Jane Doe</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </details>
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* PDF Files Section */}
           {pdfFiles.length > 0 && (
             <div className="wo-pdf-section">
@@ -442,6 +587,21 @@ function WorkOrderCard({ order, expanded, onToggle, onDelete }) {
               </div>
             </div>
           )}
+
+          {/* Status Reference */}
+          <div className="wo-status-reference">
+            <h4 className="wo-status-ref-title">📋 Available Status Options</h4>
+            <div className="wo-status-options-grid">
+              {STATUS_OPTIONS.map((opt) => (
+                <div key={opt.value} className="wo-status-option-card">
+                  <div className={`wo-status-option-badge ${opt.value}`}>
+                    {opt.label}
+                  </div>
+                  <p className="wo-status-option-desc">{opt.description}</p>
+                </div>
+              ))}
+            </div>
+          </div>
 
           {error && <div className="msg error">{error}</div>}
 
@@ -490,7 +650,7 @@ function WorkOrderCard({ order, expanded, onToggle, onDelete }) {
                     </td>
                     <td>
                       <span className={`status-badge ${it.status}`}>
-                        {it.status === 'used' ? 'Used' : 'Available'}
+                        {getStatusInfo(it.status).label}
                       </span>
                     </td>
                     <td>{it.used_by || '—'}</td>
