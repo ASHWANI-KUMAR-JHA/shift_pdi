@@ -18,6 +18,16 @@ import {
   parsePastedRows,
   parseUploadedFile,
 } from '../utils/installations';
+import BulkUploadPreviewModal from './BulkUploadPreviewModal';
+import {
+  analyzeInstallationsForPreview,
+  downloadBulkUploadTemplate,
+  validateNoDuplicateSerials,
+  categorizePreviewResults,
+  ITEM_CATEGORIES,
+} from '../utils/bulkUploadPreview';
+import { findWorkOrderByOrderNumber } from '../utils/workorders';
+import { markItemUsed, markItemAvailable } from '../utils/workorders';
 import { storePendingJCRImport } from '../utils/jcrDataTransfer';
 import { fetchAvailableWorkOrders } from '../utils/workOrderSync';
 import { uploadInstallationImage } from '../utils/storageUploads';
@@ -76,6 +86,14 @@ function InstallationRegister({ onBack, onLogout }) {
   // Tracks whether the dashboard dataset has been fetched at least once, so we
   // don't hit the API again every time the user switches back to the dashboard.
   const [loaded, setLoaded] = useState(false);
+
+  // Bulk upload preview modal state
+  const [showPreviewModal, setShowPreviewModal] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewData, setPreviewData] = useState(null);
+  const [pendingUploadRows, setPendingUploadRows] = useState(null);
+  const [previewConfirming, setPreviewConfirming] = useState(false);
+  const [workOrderIdForPreview, setWorkOrderIdForPreview] = useState(null);
 
   // Load available work orders when component mounts or when switching to entry mode
   useEffect(() => {
@@ -167,22 +185,84 @@ function InstallationRegister({ onBack, onLogout }) {
           setMessage({ type: 'error', text: 'No data rows found in the uploaded file.' });
           return;
         }
-        setRows((prev) => {
-          const base = prev.length === 1 && isEmptyRow(prev[0]) ? [] : prev;
-          let nextId = base.length ? Math.max(...base.map((r) => r._id)) + 1 : 1;
-          const mapped = parsed.map((p) => ({ _id: nextId++, ...p }));
-          return [...base, ...mapped];
-        });
-        setMessage({
-          type: 'success',
-          text: `Loaded ${parsed.length} row(s) from file. Review, then Save to Supabase.`,
-        });
+
+        // Store parsed rows and prepare preview
+        setPendingUploadRows(parsed);
+
+        // Find work order ID for validation
+        let woId = null;
+        if (workOrder) {
+          try {
+            const woData = await findWorkOrderByOrderNumber(workOrder);
+            woId = woData?.id;
+          } catch (err) {
+            console.warn('Could not find work order ID:', err);
+          }
+        }
+        setWorkOrderIdForPreview(woId);
+
+        // Show preview modal with loading state
+        setShowPreviewModal(true);
+        setPreviewLoading(true);
+
+        // Analyze installations
+        const analysis = await analyzeInstallationsForPreview(parsed, woId);
+        const duplicates = validateNoDuplicateSerials(parsed);
+        const preview = categorizePreviewResults(analysis, duplicates);
+        setPreviewData(preview);
       } catch (err) {
         setMessage({ type: 'error', text: `Upload failed: ${err.message}` });
+        setShowPreviewModal(false);
+      } finally {
+        setPreviewLoading(false);
       }
     },
     [projectName, workOrder]
   );
+
+  // Handle confirming the preview and saving rows
+  const handlePreviewConfirm = useCallback(async () => {
+    if (!pendingUploadRows) return;
+    setPreviewConfirming(true);
+    try {
+      setRows((prev) => {
+        const base = prev.length === 1 && isEmptyRow(prev[0]) ? [] : prev;
+        let nextId = base.length ? Math.max(...base.map((r) => r._id)) + 1 : 1;
+        const mapped = pendingUploadRows.map((p) => ({ _id: nextId++, ...p }));
+        return [...base, ...mapped];
+      });
+      setMessage({
+        type: 'success',
+        text: `Loaded ${pendingUploadRows.length} row(s) from file. Review and adjust data, then Save to Supabase.`,
+      });
+      setShowPreviewModal(false);
+      setPendingUploadRows(null);
+      setPreviewData(null);
+    } catch (err) {
+      setMessage({ type: 'error', text: `Failed to add rows: ${err.message}` });
+    } finally {
+      setPreviewConfirming(false);
+    }
+  }, [pendingUploadRows]);
+
+  // Handle reverting the upload without saving
+  const handlePreviewRevert = useCallback(() => {
+    setShowPreviewModal(false);
+    setPendingUploadRows(null);
+    setPreviewData(null);
+    setMessage({ type: 'info', text: 'Upload cancelled. No data was added.' });
+  }, []);
+
+  // Handler to download empty template
+  const handleDownloadTemplate = useCallback(async () => {
+    try {
+      await downloadBulkUploadTemplate(
+        `Installation_Template_${new Date().toISOString().split('T')[0]}.xlsx`
+      );
+    } catch (err) {
+      setMessage({ type: 'error', text: `Failed to download template: ${err.message}` });
+    }
+  }, []);
 
   const handleSave = useCallback(async () => {
     setSaving(true);
@@ -335,6 +415,14 @@ function InstallationRegister({ onBack, onLogout }) {
             setWorkOrderSearch={setWorkOrderSearch}
             filteredWorkOrders={filteredWorkOrders}
             handleSelectWorkOrder={handleSelectWorkOrder}
+            showPreviewModal={showPreviewModal}
+            setShowPreviewModal={setShowPreviewModal}
+            previewData={previewData}
+            previewLoading={previewLoading}
+            previewConfirming={previewConfirming}
+            handlePreviewConfirm={handlePreviewConfirm}
+            handlePreviewRevert={handlePreviewRevert}
+            handleDownloadTemplate={handleDownloadTemplate}
           />
         ) : (
           <DashboardView
@@ -361,6 +449,8 @@ function EntryView({
   rows, addRow, removeRow, updateCell, handlePaste, handleSave, handleBulkUpload, saving, message,
   availableWorkOrders, showWorkOrderDropdown, setShowWorkOrderDropdown, 
   workOrderSearch, setWorkOrderSearch, filteredWorkOrders, handleSelectWorkOrder,
+  showPreviewModal, setShowPreviewModal, previewData, previewLoading, previewConfirming,
+  handlePreviewConfirm, handlePreviewRevert, handleDownloadTemplate,
 }) {
   const fileInputRef = useRef(null);
 
@@ -468,6 +558,9 @@ function EntryView({
 
       <div className="entry-actions">
         <button className="btn-add" onClick={addRow}><Plus size={16} /> Add Row</button>
+        <button className="btn-add" onClick={handleDownloadTemplate}>
+          <Download size={16} /> Download Template
+        </button>
         <button className="btn-add" onClick={() => fileInputRef.current?.click()}>
           <Upload size={16} /> Bulk Upload
         </button>
@@ -484,6 +577,17 @@ function EntryView({
       </div>
 
       {message && <div className={`msg ${message.type}`}>{message.text}</div>}
+
+      {/* Preview Modal */}
+      <BulkUploadPreviewModal
+        isOpen={showPreviewModal}
+        onClose={handlePreviewRevert}
+        onConfirm={handlePreviewConfirm}
+        onRevert={handlePreviewRevert}
+        previewData={previewData}
+        loading={previewLoading}
+        confirming={previewConfirming}
+      />
 
       <div className="entry-table-wrapper" onPaste={handlePaste}>
         <table className="entry-table">
